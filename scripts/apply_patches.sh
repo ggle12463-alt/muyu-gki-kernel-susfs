@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Integrates KernelSU-Next, SUSFS (gki-android14-6.1), and Droidspaces-OSS
+# (kABI-safe SYSVIPC patch + defconfig fragments) into a synced AOSP GKI tree.
+set -euo pipefail
+
+KERNEL_DIR="${KERNEL_DIR:?KERNEL_DIR must be set (path to synced repo root)}"
+REPO_DIR="${REPO_DIR:?REPO_DIR must be set (path to muyu-gki-kernel repo)}"
+ENABLE_SUSFS="${ENABLE_SUSFS:-true}"
+ENABLE_KSU="${ENABLE_KSU:-true}"
+ENABLE_DROIDSPACES="${ENABLE_DROIDSPACES:-true}"
+DISABLE_MODULE_SIG_PROTECT="${DISABLE_MODULE_SIG_PROTECT:-true}"
+USE_STOCK_CERT="${USE_STOCK_CERT:-false}"
+DROIDSPACES_KABI_SLOTS="${DROIDSPACES_KABI_SLOTS:-6_7_8}"
+LOCALVERSION_SUFFIX="${LOCALVERSION_SUFFIX:-}"
+
+COMMON_DIR="$KERNEL_DIR/common"
+FRAGMENT="$COMMON_DIR/muyu_defconfig.fragment"
+
+[ -d "$COMMON_DIR/drivers" ] || { echo "ERROR: $COMMON_DIR/drivers not found" >&2; exit 1; }
+
+retry() {
+  local n=0
+  until [ "$n" -ge 5 ]; do
+    "$@" && return 0
+    n=$((n + 1))
+    echo "[!] retry $n/5 failed for: $*" >&2
+    sleep 5
+  done
+  return 1
+}
+
+: > "$FRAGMENT"
+
+append_fragment() {
+  local src="$1"
+  grep -E '^(CONFIG_[A-Z0-9_]+=(y|m|n|"[^"]*")|# CONFIG_[A-Z0-9_]+ is not set)$' "$src" >> "$FRAGMENT"
+}
+
+if [ "$ENABLE_KSU" != "true" ] && [ "$ENABLE_SUSFS" = "true" ]; then
+  echo "ERROR: SUSFS requires KernelSU; enable_kernelsu must be true when enable_susfs is true" >&2
+  exit 1
+fi
+
+if [ "$ENABLE_KSU" = "true" ]; then
+echo "=== 1. Integrate KernelSU-Next ==="
+if [ "$ENABLE_SUSFS" = "true" ]; then
+  KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
+  KSU_BRANCH="dev-susfs"
+else
+  KSU_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
+  KSU_BRANCH="dev"
+fi
+
+rm -rf "$KERNEL_DIR/KernelSU-Next" "$COMMON_DIR/drivers/kernelsu"
+retry git clone -b "$KSU_BRANCH" "$KSU_REPO" "$KERNEL_DIR/KernelSU-Next"
+
+# Stamp real KSU version/tag into Kbuild fallbacks because Bazel's sandbox strips .git
+KSU_COUNT="$(git -C "$KERNEL_DIR/KernelSU-Next" rev-list --count HEAD 2>/dev/null || echo 3600)"
+KSU_VER=$((30000 + KSU_COUNT))
+KSU_TAG="$(git -C "$KERNEL_DIR/KernelSU-Next" describe --tags --abbrev=0 2>/dev/null || echo v3.0.0)"
+echo "[*] Stamping KernelSU-Next version=${KSU_VER} tag=${KSU_TAG} into Kbuild"
+sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$KERNEL_DIR/KernelSU-Next/kernel/Kbuild"
+sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$KERNEL_DIR/KernelSU-Next/kernel/Kbuild"
+
+# Wire KernelSU-Next into common/drivers
+ln -sf ../../KernelSU-Next/kernel "$COMMON_DIR/drivers/kernelsu"
+if ! grep -q 'drivers/kernelsu/Kconfig' "$COMMON_DIR/drivers/Kconfig"; then
+  sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$COMMON_DIR/drivers/Kconfig"
+fi
+if ! grep -q 'CONFIG_KSU' "$COMMON_DIR/drivers/Makefile"; then
+  echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "$COMMON_DIR/drivers/Makefile"
+fi
+echo "CONFIG_KSU=y" >> "$FRAGMENT"
+
+if [ "$ENABLE_SUSFS" = "true" ]; then
+  echo "=== 2. Apply SUSFS (gki-android14-6.1) ==="
+  rm -rf "$KERNEL_DIR/susfs4ksu"
+  retry git clone --depth=1 -b gki-android14-6.1 \
+    https://gitlab.com/simonpunk/susfs4ksu.git "$KERNEL_DIR/susfs4ksu"
+
+  cp -v "$KERNEL_DIR/susfs4ksu/kernel_patches/fs/"* "$COMMON_DIR/fs/"
+  cp -v "$KERNEL_DIR/susfs4ksu/kernel_patches/include/linux/"* "$COMMON_DIR/include/linux/"
+
+  # SUSFS v2.4.0 uses SUSFS_LOGI_RL/SUSFS_LOGE_RL in fs/susfs.c even when
+  # CONFIG_KSU_SUSFS_ENABLE_LOG is disabled, but its #else branch only defines
+  # SUSFS_LOGI/SUSFS_LOGE. Supply empty ratelimited variants so the stealth
+  # profile (logging disabled) compiles cleanly and emits no SUSFS log lines.
+  python3 - "$COMMON_DIR/fs/susfs.c" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+src = path.read_text()
+# The enabled-log branch already defines SUSFS_LOGI_RL once. We need the
+# disabled-log branch to define it as well, so require at least two definitions.
+if src.count("#define SUSFS_LOGI_RL(fmt, ...)") < 2:
+    # Only patch the disabled-log branch, not the enabled definitions at the top.
+    m = re.search(r"(#define SUSFS_LOGI\(fmt, \.\.\.\)[^\n]*\n#define SUSFS_LOGE\(fmt, \.\.\.\)[^\n]*\n)(#endif)", src)
+    if not m:
+        raise SystemExit("ERROR: could not locate disabled SUSFS logging branch")
+    extra = "#define SUSFS_LOGI_RL(fmt, ...) \n#define SUSFS_LOGE_RL(fmt, ...) \n"
+    src = src[:m.end(1)] + extra + src[m.end(1):]
+    path.write_text(src)
+    print("[OK] Added empty SUSFS_LOGI_RL/SUSFS_LOGE_RL macros for disabled-log build")
+else:
+    print("[OK] SUSFS ratelimited fallback macros already present")
+PYEOF
+  [ "$(grep -c '^#define SUSFS_LOGI_RL(fmt, ...)' "$COMMON_DIR/fs/susfs.c")" -ge 2 ] || {
+    echo "ERROR: disabled-log SUSFS_LOGI_RL fallback was not applied" >&2; exit 1;
+  }
+
+  (
+    cd "$COMMON_DIR"
+    patch -p1 --forward --batch --fuzz=3 < "$KERNEL_DIR/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch" || true
+
+    # Heal known #include context drift on older 6.1 monthly branches (e.g. 2025-06 / 2025-01)
+    if [ -f fs/namespace.c.rej ]; then
+      python3 - <<'PYEOF'
+from pathlib import Path
+rej = Path("fs/namespace.c.rej").read_text()
+if "susfs_def.h" in rej and "CL_COPY_MNT_NS" in rej and rej.count("@@ ") == 1:
+    src = Path("fs/namespace.c").read_text()
+    if "susfs_def.h" not in src:
+        anchor1 = '#include "internal.h"\n'
+        assert anchor1 in src, "anchor1 missing in fs/namespace.c"
+        src = src.replace(anchor1, anchor1 + '#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n', 1)
+    if "#define CL_COPY_MNT_NS" not in src:
+        anchor2 = '/* Maximum number of mounts in a mount namespace */\n'
+        assert anchor2 in src, "anchor2 missing in fs/namespace.c"
+        block2 = (
+            '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+            'extern bool susfs_is_current_ksu_domain(void);\n'
+            'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n'
+            '#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n'
+            '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n'
+        )
+        src = src.replace(anchor2, block2 + anchor2, 1)
+    Path("fs/namespace.c").write_text(src)
+    Path("fs/namespace.c.rej").unlink()
+    print("[OK] Healed fs/namespace.c #include/extern header hunk")
+PYEOF
+    fi
+
+    if [ -f fs/proc/base.c.rej ]; then
+      python3 - <<'PYEOF'
+from pathlib import Path
+rej = Path("fs/proc/base.c.rej").read_text()
+if "susfs_def.h" in rej and rej.count("@@ ") == 1:
+    src = Path("fs/proc/base.c").read_text()
+    if "susfs_def.h" not in src:
+        anchor = '#include "internal.h"\n'
+        assert anchor in src, "anchor missing in fs/proc/base.c"
+        block = (
+            '#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n'
+            '#include <linux/susfs_def.h>\n'
+            '#endif // #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n'
+        )
+        src = src.replace(anchor, block + anchor, 1)
+    Path("fs/proc/base.c").write_text(src)
+    Path("fs/proc/base.c.rej").unlink()
+    print("[OK] Healed fs/proc/base.c #include header hunk")
+PYEOF
+    fi
+
+    if find . -name '*.rej' | grep -q .; then
+      echo "ERROR: SUSFS patch produced unresolved .rej files:" >&2
+      find . -name '*.rej' >&2
+      exit 1
+    fi
+  )
+
+  append_fragment "$REPO_DIR/configs/susfs.fragment"
+fi
+else
+  echo "=== 1-2. KernelSU/SUSFS disabled: vanilla diagnostic build ==="
+fi
+
+if [ "$ENABLE_DROIDSPACES" = "true" ]; then
+  echo "=== 3. Apply Droidspaces-OSS SYSVIPC kABI Patch & Config ==="
+  rm -rf "$KERNEL_DIR/Droidspaces-OSS"
+  retry git clone --depth=1 -b main \
+    https://github.com/ravindu644/Droidspaces-OSS.git "$KERNEL_DIR/Droidspaces-OSS"
+
+  KABI_PATCH="$KERNEL_DIR/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_${DROIDSPACES_KABI_SLOTS}.patch"
+  [ -f "$KABI_PATCH" ] || { echo "ERROR: missing $KABI_PATCH" >&2; exit 1; }
+  echo "[*] Applying Droidspaces kABI patch: $(basename "$KABI_PATCH")"
+
+  (
+    cd "$COMMON_DIR"
+    patch -p1 --forward --batch < "$KABI_PATCH"
+    if find . -name '*.rej' | grep -q .; then
+      echo "ERROR: Droidspaces kABI patch produced .rej files:" >&2
+      find . -name '*.rej' >&2
+      exit 1
+    fi
+  )
+
+  append_fragment "$REPO_DIR/configs/droidspaces.fragment"
+fi
+
+if [ "$USE_STOCK_CERT" = "true" ]; then
+  mkdir -p "$COMMON_DIR/certs"
+  cp "$REPO_DIR/certs/muyu-stock-public.pem" "$COMMON_DIR/certs/stock-public.pem"
+  echo 'CONFIG_SYSTEM_TRUSTED_KEYS="certs/stock-public.pem"' >> "$FRAGMENT"
+  echo "[OK] Embedded muyu stock public certificate for module signature verification"
+fi
+
+echo "=== 4. Disable MODULE_SIG_PROTECT & Clean LOCALVERSION ==="
+{
+  if [ "$DISABLE_MODULE_SIG_PROTECT" = "true" ]; then
+    echo "# CONFIG_MODULE_SIG_PROTECT is not set"
+  else
+    echo "CONFIG_MODULE_SIG_PROTECT=y"
+  fi
+  echo "# CONFIG_LOCALVERSION_AUTO is not set"
+  if [ -n "$LOCALVERSION_SUFFIX" ]; then
+    echo "CONFIG_LOCALVERSION=\"${LOCALVERSION_SUFFIX}\""
+  fi
+} >> "$FRAGMENT"
+
+# Prevent -dirty / -maybe-dirty suffixes in uname -r
+if [ -f "$COMMON_DIR/scripts/setlocalversion" ]; then
+  sed -i 's/-maybe-dirty//g; s/ -dirty//g; s/-dirty//g' "$COMMON_DIR/scripts/setlocalversion"
+fi
+if [ -f "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl" ]; then
+  sed -i 's/-maybe-dirty//g' "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl"
+fi
+
+# Stamp real kernel commit timestamp so uname -v does not show Jan 1 1970
+if [ -f "$COMMON_DIR/build.config.gki.aarch64" ]; then
+  COMMIT_EPOCH="$(git -C "$COMMON_DIR" log -1 --format=%ct 2>/dev/null || date +%s)"
+  COMMIT_DATE="$(TZ=UTC date -d "@${COMMIT_EPOCH}" '+%a %b %e %H:%M:%S UTC %Y' 2>/dev/null || date -u)"
+  if ! grep -q 'KBUILD_BUILD_TIMESTAMP' "$COMMON_DIR/build.config.gki.aarch64"; then
+    printf '\nexport SOURCE_DATE_EPOCH=%q\nexport KBUILD_BUILD_TIMESTAMP=%q\n' \
+      "$COMMIT_EPOCH" "$COMMIT_DATE" >> "$COMMON_DIR/build.config.gki.aarch64"
+  fi
+fi
+
+echo "=== Final muyu_defconfig.fragment ==="
+cat "$FRAGMENT"
